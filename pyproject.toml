@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cardit"
+version = "1.0.0"
+description = "Credit card checker (Luhn, card type, expiry, CVV)"
+readme = "cardit/README.md"
+requires-python = ">=3.8"
+license = {text = "MIT"}
+authors = [{name = "Cardit"}]
+
+[project.scripts]
+cardit = "cardit.card_checker:main"
+
+[tool.setuptools]
+packages = ["cardit"]
