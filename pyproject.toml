@@ -14,5 +14,8 @@ authors = [{name = "Cardit"}]
 [project.scripts]
 cardit = "cardit.card_checker:main"
 
+[project.optional-dependencies]
+payments = ["stripe>=5.0"]
+
 [tool.setuptools]
 packages = ["cardit"]

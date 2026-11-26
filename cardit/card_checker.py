@@ -9,20 +9,22 @@ Validates credit card numbers:
   * Card number length check per card type
   * Expiry date check (must be current month or later)
   * CVV check (3 digits; 3 or 4 for Visa)
+  * BIN lookup (issuer / country / bank / card type / currency)
+  * Test-card detection + risk label
 
-Usage (single card):
+Commands:
+  check     Validate a single card (default)
+  generate  Generate Luhn-valid cards by brand
+  bin       Look up BIN details for a prefix
+  pay       Charge a card via Stripe (or do a $1 live check)
+
+Examples:
   python3 card_checker.py 4111111111111111
-  python3 card_checker.py 4111111111111111 --expiry 12/28 --cvv 123
-  python3 card_checker.py 4111 1111 1111 1111 --expiry 12/28 --cvv 123 --json
-
-Usage (interactive REPL):
-  python3 card_checker.py
-  cardit> 4111111111111111 12/28 123
-  cardit> q
-
-Usage (bulk from file, one card per line):
-  python3 card_checker.py --file cards.txt
-  # Each line: <card> [expiry] [cvv]   (# for comments, blank lines skipped)
+  python3 cardit 4111111111111111 --expiry 12/28 --cvv 123
+  python3 cardit generate --brand visa --count 5
+  python3 cardit bin 411111
+  python3 cardit pay 4111111111111111 --expiry 12/28 --cvv 123 --amount 100
+  python3 cardit --file cards.txt
 
 Exit codes: 0 = valid, 1 = invalid, 2 = usage error
 """
@@ -32,6 +34,18 @@ import json
 import re
 import sys
 from datetime import datetime
+
+from cardit.bin_db import lookup_bin, lookup_bin_for_number
+from cardit.core import (
+    check_cvv,
+    check_expiry,
+    detect_card_type,
+    expiry_months_left,
+    format_number,
+    luhn_check_digit,
+    luhn_valid,
+)
+from cardit.generator import generate_cards, generate_full, is_test_card
 
 USE_COLOR = sys.stdout.isatty()
 
@@ -61,122 +75,36 @@ def dim(t):
 
 
 # ---------------------------------------------------------------------------
-# Card type detection (BIN / prefix based)
+# Validation helpers (re-exported from core for a stable public API)
 # ---------------------------------------------------------------------------
 
-def detect_card_type(number):
-    """Return (card_type, tuple_of_valid_lengths) or (None, None)."""
-    n = number
-    p2 = n[:2]
-    p4 = n[:4]
-    p5 = n[:5]
-
-    if n.startswith("4"):
-        return "Visa", (13, 16)
-    if p2 in ("51", "52", "53", "54", "55"):
-        return "Mastercard", (16,)
-    if n.startswith("2") and p5.isdigit() and 22210 <= int(p5) <= 27207:
-        return "Mastercard", (16,)
-    if p2 in ("34", "37"):
-        return "American Express", (15,)
-    if p4 == "6011" or p4.startswith("65") or (p4.startswith("64") and p4[2:] >= "44"):
-        return "Discover", (16,)
-    if p2 in ("81", "82"):
-        return "RuPay", (16,)
-    if p4.startswith("35") and "3528" <= p4 <= "3589":
-        return "JCB", (16,)
-    if p2 == "36" or "3056" <= p4 <= "3058":
-        return "Diners Club", (14,)
-    if p2 == "62":
-        return "UnionPay", (16,)
-    if p2 == "95":
-        return "Elo", (16,)
-    if p2 == "90":
-        return "Troy", (16,)
-    return None, None
-
-
-# ---------------------------------------------------------------------------
-# Validation checks
-# ---------------------------------------------------------------------------
-
-def luhn_valid(number):
-    """Luhn (mod-10) checksum. number must be digits only."""
-    total = 0
-    for i, ch in enumerate(reversed(number)):
-        d = int(ch)
-        if i % 2 == 1:
-            d *= 2
-            if d > 9:
-                d -= 9
-        total += d
-    return total % 10 == 0
-
-
-def luhn_check_digit(base):
-    """Return the check digit that makes base + digit Luhn-valid, or None."""
-    for d in range(10):
-        if luhn_valid(base + str(d)):
-            return d
-    return None
-
-
-def check_expiry(expiry):
-    """Validate MM/YY expiry. Returns (ok, message)."""
-    e = expiry.strip().replace("-", "/").replace(" ", "")
-    if re.fullmatch(r"\d{2}/\d{2}", e):
-        mm, yy = e.split("/")
-    elif re.fullmatch(r"\d{4}", e):
-        mm, yy = e[:2], e[2:]
-    else:
-        return False, "Expiry format must be MM/YY (e.g. 12/28)"
-    if not 1 <= int(mm) <= 12:
-        return False, f"Month must be 01-12 (got {mm})"
-    year = 2000 + int(yy)
-    now = datetime.now()
-    if year < now.year or (year == now.year and int(mm) < now.month):
-        return False, f"Expiry {e} is in the past"
-    return True, f"Expiry {e} is valid (not expired)"
-
-
-def expiry_months_left(expiry):
-    """Return months until expiry, or None if unparseable/past."""
-    e = expiry.strip().replace("-", "/").replace(" ", "")
-    if re.fullmatch(r"\d{2}/\d{2}", e):
-        mm, yy = e.split("/")
-    elif re.fullmatch(r"\d{4}", e):
-        mm, yy = e[:2], e[2:]
-    else:
-        return None
-    if not 1 <= int(mm) <= 12:
-        return None
-    year = 2000 + int(yy)
-    now = datetime.now()
-    if year < now.year or (year == now.year and int(mm) < now.month):
-        return None
-    return (year - now.year) * 12 + (int(mm) - now.month)
-
-
-def check_cvv(cvv, card_type):
-    """CVV must be 3 digits, or 3-4 digits for Visa. Returns (ok, message)."""
-    cvv = cvv.strip()
-    if not re.fullmatch(r"\d{3,4}", cvv):
-        return False, "CVV must be 3 or 4 digits"
-    if card_type == "Visa":
-        return True, "CVV format valid"
-    if len(cvv) != 3:
-        return False, f"CVV must be exactly 3 digits for {card_type or 'this card type'}"
-    return True, "CVV format valid"
-
-
-def format_number(number, card_type):
-    """Format a card number for display (4-4-4-4, or 4-6-5 for Amex)."""
+def mask_number(number, card_type=None):
+    """Mask a card number, keeping the last 4 digits (xxxx xxxx xxxx 1234)."""
+    digits = "".join(ch for ch in (number or "") if ch.isdigit())
+    if not digits:
+        return "•••• •••• •••• ••••"
+    if len(digits) <= 4:
+        return "•••• " + digits
     if card_type == "American Express":
-        return f"{number[:4]} {number[4:10]} {number[10:]}"
-    return " ".join(number[i:i + 4] for i in range(0, len(number), 4))
+        return f"•••• •••••• •••• {digits[-4:]}"
+    groups = [digits[i:i + 4] for i in range(0, len(digits), 4)]
+    masked = ["••••"] * (len(groups) - 1) + [groups[-1]]
+    return " ".join(masked)
 
 
-def check_card(number, expiry=None, cvv=None):
+def compute_risk(result):
+    """Return a short risk label for a check result."""
+    if result.get("is_test_card"):
+        return "test card (public)"
+    luhn = result["checks"].get("luhn", {})
+    if not luhn.get("ok", False):
+        return "invalid checksum"
+    if result["card_type"] is None:
+        return "unknown brand"
+    return "ok"
+
+
+def check_card(number, expiry=None, cvv=None, name=None, address=None):
     """Run all checks. Returns a dict with 'valid' and per-check results."""
     raw = re.sub(r"\D", "", number or "")
     result = {
@@ -184,9 +112,13 @@ def check_card(number, expiry=None, cvv=None):
         "card_type": None,
         "valid": False,
         "checks": {},
+        "is_test_card": False,
+        "bin": None,
+        "risk": None,
     }
     if not raw:
         result["checks"]["number"] = {"ok": False, "message": "Empty card number"}
+        result["risk"] = compute_risk(result)
         return result
 
     card_type, valid_lengths = detect_card_type(raw)
@@ -228,9 +160,18 @@ def check_card(number, expiry=None, cvv=None):
         ok, msg = check_cvv(cvv, card_type)
         result["checks"]["cvv"] = {"ok": ok, "message": msg}
 
+    # BIN lookup + test-card detection
+    result["is_test_card"] = is_test_card(raw)
+    result["bin"] = lookup_bin_for_number(raw)
+
     result["valid"] = luhn_ok and result["checks"]["length"]["ok"] and all(
         ch["ok"] for ch in result["checks"].values()
     )
+    result["risk"] = compute_risk(result)
+    if name is not None:
+        result["name"] = name.strip()
+    if address is not None:
+        result["address"] = address.strip()
     return result
 
 
@@ -238,14 +179,21 @@ def check_card(number, expiry=None, cvv=None):
 # Reporting
 # ---------------------------------------------------------------------------
 
-def print_report(r):
+def print_report(r, mask=False, show_bin=True):
     print(c("\n" + "=" * 56, "1"))
     print(c("   CARDIT — CREDIT CARD CHECKER", "1"))
     print(c("=" * 56, "1"))
     print()
 
-    print(c("Card number :", "1") + " " + format_number(r["number"], r["card_type"]))
+    if mask:
+        print(c("Card number :", "1") + " " + mask_number(r["number"], r["card_type"]))
+    else:
+        print(c("Card number :", "1") + " " + format_number(r["number"], r["card_type"]))
     print(c("Card type   :", "1") + " " + (r["card_type"] or "Unknown (no BIN match)"))
+    if r.get("name"):
+        print(c("Card holder :", "1") + " " + r["name"])
+    if r.get("address"):
+        print(c("Address     :", "1") + " " + r["address"])
     print(c("-" * 56, "1"))
 
     for name, check in r["checks"].items():
@@ -260,7 +208,27 @@ def print_report(r):
         if months is not None:
             print(f"             {dim(f'{months} months left')}")
 
+    bin_data = r.get("bin")
+    if show_bin and bin_data:
+        print(c("-" * 56, "1"))
+        print(c("  BIN DETAILS", "1"))
+        print(f"  BIN        : {bin_data['bin']}")
+        print(f"  Issuer     : {bin_data['issuer']}")
+        print(f"  Country    : {bin_data['country']} ({bin_data['country_code']})")
+        print(f"  Card type  : {bin_data['card_type']} ({bin_data['category']})")
+        print(f"  Currency   : {bin_data['currency']}")
+
     print(c("-" * 56, "1"))
+    risk = r.get("risk")
+    if risk == "ok":
+        risk_str = green("ok")
+    elif risk and "test" in risk:
+        risk_str = yellow(risk)
+    elif risk:
+        risk_str = red(risk)
+    else:
+        risk_str = dim("n/a")
+    print(f"  Risk      : {risk_str}")
     if r["valid"]:
         print(c("  OVERALL   : PASS — valid card number", "1"))
     else:
@@ -294,7 +262,7 @@ def run_repl():
     return 0
 
 
-def run_file(path):
+def run_file(path, csv_out=None):
     try:
         with open(path) as f:
             lines = f.readlines()
@@ -304,6 +272,7 @@ def run_file(path):
 
     total = 0
     valid = 0
+    rows = []
     for raw_line in lines:
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -315,32 +284,166 @@ def run_file(path):
             valid += 1
         status = green("VALID  ") if r["valid"] else red("INVALID")
         print(f"{status}  {format_number(r['number'], r['card_type'])}  ({r['card_type'] or 'Unknown'})")
+        rows.append({
+            "number": r["number"],
+            "card_type": r["card_type"],
+            "valid": r["valid"],
+            "risk": r.get("risk"),
+        })
 
     print(c(f"\nSummary: {valid}/{total} valid", "1"))
+    if csv_out:
+        try:
+            with open(csv_out, "w") as f:
+                f.write("number,card_type,valid,risk\n")
+                for row in rows:
+                    f.write(f"{row['number']},{row['card_type']},{row['valid']},{row['risk']}\n")
+            print(c(f"\nCSV written to {csv_out}", "1"))
+        except OSError as e:
+            print(red(f"Error writing CSV: {e}"))
     return 0
 
 
+def run_generate(args):
+    try:
+        if args.full:
+            for _ in range(args.count):
+                card = generate_full(args.brand, length=args.length, prefix=args.prefix)
+                if args.json:
+                    print(json.dumps(card))
+                else:
+                    print(f"{card['number']}  exp={card['expiry']}  cvv={card['cvv']}  ({card['brand']})")
+        else:
+            cards = generate_cards(args.brand, count=args.count, length=args.length, prefix=args.prefix)
+            if args.json:
+                print(json.dumps(cards))
+            else:
+                for c in cards:
+                    print(c)
+    except ValueError as e:
+        print(red(f"Error: {e}"))
+        return 1
+    return 0
+
+
+def run_bin(args):
+    result = lookup_bin(args.bin)
+    if result is None:
+        print(c("No BIN match for", "1") + f" {args.bin}")
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(c("BIN DETAILS", "1"))
+        print(f"  BIN        : {result['bin']}")
+        print(f"  Brand      : {result['brand']}")
+        print(f"  Type       : {result['card_type']}")
+        print(f"  Category   : {result['category']}")
+        print(f"  Issuer     : {result['issuer']}")
+        print(f"  Country    : {result['country']} ({result['country_code']})")
+        print(f"  Currency   : {result['currency']}")
+    return 0
+
+
+def run_pay(args):
+    from cardit.stripe_pay import charge_card, check_card_live
+    try:
+        if args.live:
+            r = check_card_live(args.card_number, args.expiry, args.cvv, api_key=args.stripe_key)
+            if r["live"]:
+                print(c("  LIVE    : card is live (charged and refunded $1.00)", "1"))
+            else:
+                print(c("  DECLINED: " + (r["error"] or "no response"), "1"))
+            return 0 if r["live"] else 1
+        r = charge_card(
+            args.card_number, args.expiry, args.cvv,
+            args.amount, currency=args.currency, api_key=args.stripe_key,
+        )
+        if r["success"]:
+            print(c(f"  CHARGED : ${args.amount / 100:.2f} {args.currency} (id={r['id']})", "1"))
+        else:
+            print(c(f"  DECLINED: {r['error']}", "1"))
+        return 0 if r["success"] else 1
+    except (ValueError, ImportError) as e:
+        print(red(f"Error: {e}"))
+        return 1
+
+
 def main():
+    argv = sys.argv[1:]
+    subcommand_names = {"check", "generate", "bin", "pay"}
+    # Default to "check" so `cardit <number>` and `cardit --file x` keep working,
+    # while explicit subcommands (check/generate/bin/pay) dispatch correctly.
+    if not argv or argv[0] not in subcommand_names:
+        argv.insert(0, "check")
+
     parser = argparse.ArgumentParser(
-        description="Cardit — credit card checker (Luhn, card type, expiry, CVV)"
+        description="Cardit — credit card checker (Luhn, card type, expiry, CVV, BIN, Stripe)"
     )
-    parser.add_argument("card_number", nargs="?", help="Card number (spaces/hyphens allowed)")
-    parser.add_argument("--expiry", "-e", help="Expiry date MM/YY (e.g. 12/28)")
-    parser.add_argument("--cvv", "-c", help="CVV code (3 or 4 digits)")
-    parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
-    parser.add_argument("--file", "-f", help="Read card numbers from a file (one per line)")
-    args = parser.parse_args()
+    subparsers = parser.add_subparsers(dest="command")
+
+    check_p = subparsers.add_parser("check", help="Validate a single card (default)")
+    check_p.add_argument("card_number", nargs="?", help="Card number (spaces/hyphens allowed)")
+    check_p.add_argument("--expiry", "-e", help="Expiry date MM/YY (e.g. 12/28)")
+    check_p.add_argument("--cvv", "-c", help="CVV code (3 or 4 digits)")
+    check_p.add_argument("--name", help="Card holder name (display only)")
+    check_p.add_argument("--address", help="Card holder address (display only)")
+    check_p.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+    check_p.add_argument("--file", "-f", help="Read card numbers from a file (one per line)")
+    check_p.add_argument("--csv", help="Write bulk results to this CSV file")
+    check_p.add_argument("--mask", action="store_true", help="Mask the card number")
+    check_p.add_argument("--no-bin", action="store_true", help="Hide BIN details")
+
+    gen_p = subparsers.add_parser("generate", help="Generate Luhn-valid cards by brand")
+    gen_p.add_argument("--brand", required=True, help="Card brand (visa, mastercard, amex, ...)")
+    gen_p.add_argument("--count", "-n", type=int, default=1, help="Number of cards to generate")
+    gen_p.add_argument("--length", type=int, help="Card number length (default: brand default)")
+    gen_p.add_argument("--prefix", help="Override the BIN prefix")
+    gen_p.add_argument("--full", action="store_true", help="Also generate expiry + CVV")
+    gen_p.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+
+    bin_p = subparsers.add_parser("bin", help="Look up BIN details for a prefix")
+    bin_p.add_argument("bin", help="BIN (first 6+ digits)")
+    bin_p.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+
+    pay_p = subparsers.add_parser("pay", help="Charge a card via Stripe (or $1 live check)")
+    pay_p.add_argument("card_number", help="Card number (spaces/hyphens allowed)")
+    pay_p.add_argument("--expiry", "-e", required=True, help="Expiry date MM/YY (e.g. 12/28)")
+    pay_p.add_argument("--cvv", "-c", required=True, help="CVV code (3 or 4 digits)")
+    pay_p.add_argument("--amount", "-a", type=int, default=100, help="Amount in cents (default 100 = $1.00)")
+    pay_p.add_argument("--currency", default="usd", help="Currency code (default usd)")
+    pay_p.add_argument("--stripe-key", default=None, help="Stripe secret key (or STRIPE_SECRET_KEY)")
+    pay_p.add_argument("--live", action="store_true", help="Do a $1 live check instead of a charge")
+
+    args = parser.parse_args(argv)
+
+    if args.command == "generate":
+        return run_generate(args)
+    if args.command == "bin":
+        return run_bin(args)
+    if args.command == "pay":
+        return run_pay(args)
+
+    # Default: check
+    card_number = args.card_number
+    expiry = args.expiry
+    cvv = args.cvv
+    name = args.name
+    address = args.address
+    want_json = args.json
+    want_mask = args.mask
+    show_bin = not args.no_bin
 
     if args.file:
-        return run_file(args.file)
-    if not args.card_number:
+        return run_file(args.file, csv_out=args.csv)
+    if not card_number:
         return run_repl()
 
-    r = check_card(args.card_number, args.expiry, args.cvv)
-    if args.json:
+    r = check_card(card_number, expiry, cvv, name=name, address=address)
+    if want_json:
         print(json.dumps(r, indent=2))
     else:
-        print_report(r)
+        print_report(r, mask=want_mask, show_bin=show_bin)
     return 0 if r["valid"] else 1
 
 

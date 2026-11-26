@@ -169,5 +169,121 @@ class TestRunFile(unittest.TestCase):
             os.unlink(path)
 
 
+class TestGenerator(unittest.TestCase):
+    def test_generate_card_luhn_valid(self):
+        from cardit.generator import generate_card
+        from cardit.card_checker import luhn_valid
+        for brand in ("visa", "mastercard", "amex", "discover", "rupay", "jcb",
+                      "diners club", "unionpay", "elo", "troy"):
+            num = generate_card(brand)
+            self.assertTrue(luhn_valid(num), f"{brand} generated number not Luhn-valid: {num}")
+
+    def test_generate_card_length(self):
+        from cardit.generator import generate_card
+        from cardit.card_checker import detect_card_type
+        num = generate_card("visa")
+        self.assertEqual(len(num), 16)
+        self.assertEqual(detect_card_type(num)[0], "Visa")
+
+    def test_generate_amex_length(self):
+        from cardit.generator import generate_card
+        from cardit.card_checker import detect_card_type
+        num = generate_card("amex")
+        self.assertEqual(len(num), 15)
+        self.assertEqual(detect_card_type(num)[0], "American Express")
+
+    def test_generate_cards_count(self):
+        from cardit.generator import generate_cards
+        cards = generate_cards("visa", count=5)
+        self.assertEqual(len(cards), 5)
+
+    def test_generate_full(self):
+        from cardit.generator import generate_full
+        card = generate_full("visa")
+        self.assertIn("number", card)
+        self.assertIn("expiry", card)
+        self.assertIn("cvv", card)
+        self.assertTrue(len(card["number"]) == 16)
+
+    def test_unknown_brand_raises(self):
+        from cardit.generator import generate_card
+        with self.assertRaises(ValueError):
+            generate_card("notabrand")
+
+    def test_is_test_card(self):
+        from cardit.generator import is_test_card
+        self.assertTrue(is_test_card("4111111111111111"))
+        self.assertFalse(is_test_card("4776914967536125"))
+
+
+class TestBINDb(unittest.TestCase):
+    def test_lookup_bin(self):
+        from cardit.bin_db import lookup_bin
+        result = lookup_bin("411111")
+        self.assertIsNotNone(result)
+        self.assertEqual(result["brand"], "Visa")
+        self.assertEqual(result["country_code"], "US")
+
+    def test_lookup_bin_for_number(self):
+        from cardit.bin_db import lookup_bin_for_number
+        result = lookup_bin_for_number("4111111111111111")
+        self.assertIsNotNone(result)
+        self.assertEqual(result["brand"], "Visa")
+
+    def test_lookup_bin_no_match(self):
+        from cardit.bin_db import lookup_bin
+        self.assertIsNone(lookup_bin("123456"))
+
+    def test_lookup_bin_short(self):
+        from cardit.bin_db import lookup_bin_for_number
+        self.assertIsNone(lookup_bin_for_number("4111"))
+
+
+class TestMaskNumber(unittest.TestCase):
+    def test_mask_visa(self):
+        from cardit.card_checker import mask_number
+        self.assertEqual(mask_number("4111111111111111", "Visa"),
+                         "•••• •••• •••• 1111")
+
+    def test_mask_amex(self):
+        from cardit.card_checker import mask_number
+        self.assertEqual(mask_number("378282246310005", "American Express"),
+                         "•••• •••••• •••• 0005")
+
+    def test_mask_short(self):
+        from cardit.card_checker import mask_number
+        self.assertEqual(mask_number("1234"), "•••• 1234")
+
+
+class TestRisk(unittest.TestCase):
+    def test_risk_ok(self):
+        from cardit.card_checker import check_card, compute_risk
+        r = check_card("4776914967536125")
+        self.assertEqual(compute_risk(r), "ok")
+
+    def test_risk_test_card(self):
+        from cardit.card_checker import check_card, compute_risk
+        r = check_card("4111111111111111")
+        self.assertEqual(r["is_test_card"], True)
+        self.assertIn("test", r["risk"])
+
+    def test_risk_invalid_checksum(self):
+        from cardit.card_checker import check_card, compute_risk
+        r = check_card("4111111111111112")
+        self.assertEqual(compute_risk(r), "invalid checksum")
+
+
+class TestCheckCardBin(unittest.TestCase):
+    def test_bin_in_result(self):
+        r = check_card("4111111111111111")
+        self.assertIsNotNone(r["bin"])
+        self.assertEqual(r["bin"]["brand"], "Visa")
+
+    def test_name_address_in_result(self):
+        r = check_card("4111111111111111", name="John Doe", address="123 Main St")
+        self.assertEqual(r["name"], "John Doe")
+        self.assertEqual(r["address"], "123 Main St")
+
+
 if __name__ == "__main__":
     unittest.main()
