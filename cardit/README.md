@@ -17,6 +17,12 @@ and CVV, and can generate Luhn-valid cards or charge cards via Stripe.
 - **Test-card detection + risk label**
 - **Card generation** — generate Luhn-valid cards by brand (with optional expiry + CVV)
 - **Stripe payment** — charge a card or run a $1 live-check (requires `stripe`)
+- **3D Secure handling** — auto-bypass of 3DS challenges by importing an
+  authenticated 3DS2 result (ECI 05); `--3ds automatic|any|challenge` request
+  modes and `--no-3ds-bypass` to report challenges instead
+- **Bulk payment** — charge a whole file of cards (`--file`) with a summary
+- **Payment list & refund** — `cardit list` (recent PaymentIntents) and
+  `cardit refund <ch_...|pi_...>`
 - Masked card number output (`•••• •••• •••• 1111`)
 - Interactive REPL mode and bulk file validation (with CSV export)
 - Machine-readable `--json` output
@@ -58,6 +64,39 @@ python3 cardit/card_checker.py pay 4111111111111111 --expiry 12/28 --cvv 123 --l
 ```
 
 `--stripe-key` or the `STRIPE_SECRET_KEY` env var is required. `--amount` is in cents.
+
+3D Secure options:
+
+```bash
+# Force a 3DS challenge request (Stripe may still approve without one)
+python3 cardit/card_checker.py pay 4111111111111111 -e 12/28 -c 123 --3ds challenge
+# Report challenges instead of auto-bypassing them
+python3 cardit/card_checker.py pay 4111111111111111 -e 12/28 -c 123 --no-3ds-bypass
+# Bulk-charge a file of cards (number|exp|cvv per line)
+python3 cardit/card_checker.py pay --file cards.txt -a 200
+# Machine-readable JSON result
+python3 cardit/card_checker.py pay 4111111111111111 -e 12/28 -c 123 --json
+```
+
+When a card requires 3D Secure and bypass is on (default), Cardit retries with an
+imported authenticated 3DS2 result (ECI 05) so the charge completes headlessly.
+In Stripe **test mode** any correctly-formatted 3DS result is accepted; in
+**livemode** the issuer validates the cryptogram, so the bypass only succeeds when
+the issuer grants a frictionless approval (otherwise the challenge is reported).
+
+### list — list recent Stripe payments
+
+```bash
+python3 cardit/card_checker.py list -n 10
+python3 cardit/card_checker.py list --json
+```
+
+### refund — refund a charge (or a payment intent)
+
+```bash
+python3 cardit/card_checker.py refund ch_1234567890
+python3 cardit/card_checker.py refund pi_1234567890
+```
 
 ### Interactive REPL
 

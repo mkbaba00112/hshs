@@ -1,0 +1,6 @@
+DataDirectory /home/codespace/.hermes/cache/scratch/tor-data
+SocksPort 9050
+ControlPort 9051
+CookieAuthentication 1
+ExitPolicy accept *:80
+ExitPolicy accept *:443

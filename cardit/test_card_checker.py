@@ -285,5 +285,106 @@ class TestCheckCardBin(unittest.TestCase):
         self.assertEqual(r["address"], "123 Main St")
 
 
+class TestDataset(unittest.TestCase):
+    def test_all_numbers_luhn_valid(self):
+        from cardit.dataset import make_dataset
+        from cardit.core import luhn_valid
+        for r in make_dataset(count=30, seed=7):
+            self.assertTrue(luhn_valid(r["number"]),
+                            f"{r['number']} should be Luhn-valid")
+
+    def test_behaviour_cards_first(self):
+        from cardit.dataset import make_dataset, BEHAVIOR_CARDS
+        recs = make_dataset(count=8, seed=1)
+        self.assertEqual([r["number"] for r in recs[:len(BEHAVIOR_CARDS)]],
+                         [n for n, _, _ in BEHAVIOR_CARDS])
+
+    def test_required_fields_present(self):
+        from cardit.dataset import make_dataset, FIELDS
+        for r in make_dataset(count=5, seed=2):
+            for f in FIELDS:
+                self.assertIn(f, r, f"missing field {f}")
+            self.assertTrue(r["name"] and r["street"] and r["city"]
+                            and r["email"] and r["phone"] and r["expiry"]
+                            and r["cvv"])
+
+    def test_seed_reproducible(self):
+        from cardit.dataset import make_dataset
+        a = make_dataset(count=10, seed=42)
+        b = make_dataset(count=10, seed=42)
+        self.assertEqual([r["number"] for r in a], [r["number"] for r in b])
+        self.assertEqual([r["name"] for r in a], [r["name"] for r in b])
+
+    def test_expiry_future_and_cvv_rule(self):
+        from cardit.dataset import make_dataset
+        from cardit.core import check_expiry, check_cvv
+        for r in make_dataset(count=12, seed=3):
+            ok, _ = check_expiry(r["expiry"])
+            self.assertTrue(ok, f"expiry {r['expiry']} should be future")
+            ok, _ = check_cvv(r["cvv"], r["brand"])
+            self.assertTrue(ok, f"cvv {r['cvv']} invalid for {r['brand']}")
+
+    def test_brands_filter(self):
+        from cardit.dataset import make_dataset, BEHAVIOR_CARDS
+        recs = make_dataset(count=8, brands=["visa", "mastercard"], seed=5)
+        # Behaviour cards are fixed; the brand filter applies to generated ones.
+        for r in recs[len(BEHAVIOR_CARDS):]:
+            self.assertIn(r["brand"], ("Visa", "Mastercard"))
+
+    def test_unknown_brand_raises(self):
+        from cardit.dataset import make_dataset
+        with self.assertRaises(ValueError):
+            make_dataset(count=2, brands=["diners-plus"], seed=5)
+
+    def test_brand_derived_from_number(self):
+        # A given number without an explicit brand must get its real brand,
+        # not a random one (BIN DB first, then prefix rules).
+        from cardit.dataset import make_record
+        cases = [
+            ("4242424242424242", "Visa"),              # prefix rule
+            ("5555555555554444", "Mastercard"),        # 5x prefix rule
+            ("378282246310005", "American Express"),   # 37 prefix rule
+            ("4000056655665556", "Visa"),              # BIN DB (400005)
+        ]
+        for number, expected in cases:
+            r = make_record(number=number)
+            self.assertEqual(r["brand"], expected, f"{number} -> {r['brand']}")
+
+    def test_render_formats(self):
+        from cardit.dataset import make_dataset, render
+        recs = make_dataset(count=3, seed=6)
+        csv_out = render(recs, "csv")
+        self.assertIn("name,number,expiry", csv_out)
+        self.assertEqual(len(csv_out.strip().splitlines()), 4)  # header + 3
+        json_out = render(recs, "json")
+        import json as _json
+        self.assertEqual(len(_json.loads(json_out)), 3)
+        txt_out = render(recs, "txt")
+        self.assertEqual(len(txt_out.strip().splitlines()), 3)
+
+
+class TestScrapeExtract(unittest.TestCase):
+    def test_triples_and_bare_numbers(self):
+        from cardit.tor_fetch import extract_card_records
+        html = ("<table>"
+                "<tr><td>4242 4242 4242 4242</td><td>12/28</td><td>123</td></tr>"
+                "<tr><td>5555-5555-5555-4444 | 09/30 | 999</td></tr>"
+                "<tr><td>4111111111111111</td></tr>"
+                "<tr><td>1234567890123456</td></tr>"  # not Luhn-valid -> dropped
+                "</table>")
+        recs = extract_card_records(html)
+        nums = [r["number"] for r in recs]
+        self.assertIn("4242424242424242", nums)
+        self.assertIn("5555555555554444", nums)
+        self.assertIn("4111111111111111", nums)
+        self.assertNotIn("1234567890123456", nums)
+
+    def test_expiry_cvv_captured(self):
+        from cardit.tor_fetch import extract_card_records
+        recs = extract_card_records("4242424242424242|12/28|123")
+        self.assertEqual(recs[0]["expiry"], "12/28")
+        self.assertEqual(recs[0]["cvv"], "123")
+
+
 if __name__ == "__main__":
     unittest.main()

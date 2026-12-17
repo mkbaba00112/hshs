@@ -107,6 +107,8 @@ BIN_DB = [
     ("510038", "Mastercard", "Debit", "Classic", "BBVA", "Mexico", "MX", "MXN"),
     ("510039", "Mastercard", "Credit", "Classic", "SBI", "India", "IN", "INR"),
     ("510040", "Mastercard", "Debit", "Classic", "HDFC", "India", "IN", "INR"),
+    ("222930", "Mastercard", "Debit", "Standard", "Jio Payments Bank", "India", "IN", "INR"),
+    ("222931", "Mastercard", "Debit", "Prepaid", "Jio Payments Bank", "India", "IN", "INR"),
 
     # ------------------------------------------------------- American Express
     ("370001", "American Express", "Credit", "Classic", "American Express", "United States", "US", "USD"),
